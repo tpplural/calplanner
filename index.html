@@ -14,10 +14,18 @@ h2{font-size:17px;margin:0}article{padding-top:8px}article span{flex:1;overflow-
 article button{color:#a84230;border:0;font-size:14px;padding:7px}article button:hover{background:#fff0eb}
 time{font-variant-numeric:tabular-nums;color:#26795f}p{margin:5px 0;color:#627369;font-size:14px}
 @media(max-width:550px){form>*{width:100%}input{flex:auto}select{width:100%}}
+#summary{margin-top:32px}
+#output{white-space:pre-wrap;overflow-wrap:anywhere;font:16px/1.3 Arial,sans-serif;color:#111;margin-top:12px}
+#copy{padding:6px 12px;font-size:14px}
 </style>
 <main><small>KOLEKTYWNIE</small><header><h1>Plan tygodnia</h1><select id="weeks" aria-label="Wybierz tydzień"></select></header>
 <form><select id="day" aria-label="Data" required></select><input placeholder="Nazwa wydarzenia" aria-label="Nazwa wydarzenia" maxlength="250" required pattern=".*\S.*"><button>+ Dodaj</button></form>
-<p id="status" role="status"></p><div id="list"></div></main>
+<p id="status" role="status"></p><div id="list"></div>
+<section id="summary" hidden>
+ <header><h2>Plan do publikacji</h2><button id="copy">Kopiuj plan</button></header>
+ <div id="output"></div>
+ <p id="feedback" role="status"></p>
+</section></main>
 <script>
 const $=s=>document.querySelector(s), weeks=$('#weeks'), day=$('#day'), form=$('form')
 const node=(tag,value)=>{const el=document.createElement(tag);el.textContent=value;return el}
@@ -26,7 +34,50 @@ async function api(path,data){
  if(!r.ok)throw Error()
  return r.json()
 }
+function marker(name){
+ if(/spotkanie otwarte/i.test(name))return '🟢'
+ if(/senior/i.test(name))return '🟡'
+ return '🟠'
+}
+
+// ISO values already use Warsaw time. Keep them independent of the browser zone.
+function eventLine(event,date){
+ const {name,start,end,all_day}=event
+ let hours=''
+ if(start && end && !all_day){
+  const from=start.slice(0,10)===date ? start.slice(11,16) : '00:00'
+  const to=end.slice(0,10)===date ? end.slice(11,16) : '24:00'
+  hours=from===to ? from+' ' : from+'-'+to+' '
+ }
+ return marker(name)+' '+hours+name
+}
+
+function renderSummary(week){
+ const days=[]
+ for(const [date,{label,events}] of Object.entries(week)){
+  if(!events.length)continue
+  const heading=label[0].toUpperCase()+label.slice(1)
+  days.push([heading,...events.map(e=>eventLine(e,date))].join('\n'))
+ }
+ $('#output').textContent=days.join('\n\n') || 'Brak wydarzeń w tym tygodniu.'
+ $('#copy').disabled=!days.length
+ $('#summary').hidden=false
+}
+
+$('#copy').onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText($('#output').textContent)
+  $('#feedback').textContent='Skopiowano plan.'
+ }catch{
+  const selection=window.getSelection()
+  selection.selectAllChildren($('#output'))
+  $('#feedback').textContent='Skopiuj zaznaczony tekst ręcznie (Ctrl+C lub ⌘C).'
+ }
+}
+
 async function refresh(action){
+ $('#summary').hidden=true
+ $('#feedback').textContent=''
  const previous=day.value
  $('#list').replaceChildren()
  day.replaceChildren()
@@ -55,6 +106,7 @@ async function refresh(action){
    }
    $('#list').append(section)
   }
+  renderSummary(week)
   $('#status').textContent='Zmiany są widoczne tylko w tym planie.'
   $('form button').disabled=false
  }catch{
