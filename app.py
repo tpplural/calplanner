@@ -1,0 +1,152 @@
+from contextlib import closing
+from datetime import date, datetime, time, timedelta
+from hashlib import sha256
+from pathlib import Path
+from secrets import compare_digest
+import os
+import sqlite3
+import uuid
+from zoneinfo import ZoneInfo
+
+import httpx
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, Field
+
+ROOT = Path(__file__).parent
+DB = ROOT / "plan.sqlite"
+TZ = ZoneInfo("Europe/Warsaw")
+DAY = timedelta(days=1)
+DAYS = "poniedziałek wtorek środa czwartek piątek sobota niedziela".split()
+PASSWORD = os.environ["PLAN_PASSWORD"].encode()
+URL = os.environ["ICAL_URL"]
+if not PASSWORD or not URL.startswith("https://calendar.google.com/calendar/ical/"):
+    raise RuntimeError("Check PLAN_PASSWORD and ICAL_URL")
+
+
+def auth(credentials: HTTPBasicCredentials = Depends(HTTPBasic())):
+    if credentials.username != "plan" or not compare_digest(credentials.password.encode(), PASSWORD):
+        raise HTTPException(401, headers={"WWW-Authenticate": "Basic"})
+
+
+app = FastAPI(dependencies=[Depends(auth)], openapi_url=None)
+
+
+@app.middleware("http")
+async def protect(request: Request, call_next):
+    if request.method == "POST" and request.headers.get("x-plan") != "1":
+        return Response(status_code=403)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+
+def choices():
+    today = datetime.now(TZ).date()
+    monday = today - today.weekday() * DAY
+    return [monday + i * 7 * DAY for i in (-1, 1, 2, 3)]
+
+
+def local(value):
+    if isinstance(value, datetime):
+        return value.astimezone(TZ) if value.tzinfo else value.replace(tzinfo=TZ)
+    return datetime.combine(value, time.min, TZ)
+
+
+def expand(raw, monday):
+    from icalendar import Calendar
+    import recurring_ical_events
+
+    calendar = Calendar.from_ical(raw)
+    query = recurring_ical_events.of(calendar)
+    for event in query.between(local(monday), local(monday + 7 * DAY)):
+        if str(event.get("STATUS", "")).upper() == "CANCELLED":
+            continue
+        start = event.decoded("DTSTART")
+        timed = isinstance(start, datetime)
+        end = event.decoded("DTEND") if "DTEND" in event else start + (
+            event.decoded("DURATION") if "DURATION" in event else DAY * (not timed))
+        instance = event.decoded("RECURRENCE-ID") if "RECURRENCE-ID" in event else start
+        key = sha256(f"{event['UID']}|{local(instance).isoformat()}".encode()).hexdigest()
+        yield key, str(event.get("SUMMARY") or "Bez nazwy"), local(start), local(end), timed
+
+
+def download(monday):
+    try:
+        response = httpx.get(URL, timeout=20)
+        response.raise_for_status()
+        return list(expand(response.content, monday))
+    except Exception:
+        raise HTTPException(502, "Nie udało się pobrać lub odczytać kalendarza.") from None
+
+
+def connect():
+    db = sqlite3.connect(DB)
+    db.execute("CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, day TEXT, name TEXT)")
+    return db
+
+
+def build_week(monday, events):
+    week = {}
+    with closing(connect()) as db:
+        hidden = {row[0] for row in db.execute("SELECT id FROM edits WHERE day IS NULL")}
+        for i, label in enumerate(DAYS):
+            day = monday + i * DAY
+            items = []
+            for key, name, start, end, timed in events:
+                if key in hidden or start >= local(day + DAY):
+                    continue
+                if end <= local(day) and start.date() != day:
+                    continue
+                clock = start.strftime("%H:%M") if timed and start.date() == day else ""
+                items.append(dict(id=key, name=name, time=clock, source="google",
+                                  start=start.isoformat(), end=end.isoformat(), all_day=not timed))
+            for key, name in db.execute("SELECT id,name FROM edits WHERE day=?", (day.isoformat(),)):
+                items.append(dict(id=key, name=name, time="", source="local"))
+            week[day.isoformat()] = dict(label=f"{label} {day:%d.%m}",
+                                         events=sorted(items, key=lambda x: x["time"]))
+    return week
+
+
+@app.get("/")
+def home():
+    return FileResponse(ROOT / "index.html")
+
+
+@app.get("/weeks")
+def weeks():
+    return [{"date": d, "label": f"{d:%d.%m.%Y} – {d+6*DAY:%d.%m.%Y}"} for d in choices()]
+
+
+@app.get("/week")
+def week(monday: date):
+    if monday not in choices():
+        raise HTTPException(400)
+    return build_week(monday, download(monday))
+
+
+class Item(BaseModel):
+    day: date
+    name: str = Field(max_length=250)
+
+
+@app.post("/add")
+def add(item: Item):
+    if not item.name.strip() or item.day - item.day.weekday()*DAY not in choices():
+        raise HTTPException(400)
+    with closing(connect()) as db, db:
+        db.execute("INSERT INTO edits VALUES (?,?,?)",
+                   (uuid.uuid4().hex, item.day.isoformat(), item.name.strip()))
+
+
+@app.post("/remove/{key}")
+def remove(key: str):
+    if len(key) not in (32, 64) or any(c not in "0123456789abcdef" for c in key):
+        raise HTTPException(400)
+    with closing(connect()) as db, db:
+        if len(key) == 32:
+            db.execute("DELETE FROM edits WHERE id=?", (key,))
+        else:
+            db.execute("INSERT OR IGNORE INTO edits(id) VALUES (?)", (key,))

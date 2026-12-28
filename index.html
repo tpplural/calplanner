@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plan tygodnia · Kolektywnie</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5ef;color:#19352e;font:16px/1.5 system-ui}
+main{width:min(780px,92%);margin:5vh auto}header,form,article{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}h1{font: bold 38px Georgia;margin:8px 0}
+small{font-weight:750;color:#22765c;letter-spacing:2px}
+select,input,button{font:inherit;border:1px solid #ccd6cf;background:white;padding:10px;border-radius:8px;color:inherit;max-width:100%}
+button,select{cursor:pointer}form{background:#deebe2;padding:16px;border-radius:14px;margin:18px 0}
+input{flex:1;min-width:140px}form button{background:#175c49;color:white;padding-inline:20px}
+section{padding:16px 20px;margin:10px 0;background:white;border-radius:12px;border:1px solid #e4e6de}
+h2{font-size:17px;margin:0}article{padding-top:8px}article span{flex:1;overflow-wrap:anywhere}
+article button{color:#a84230;border:0;font-size:14px;padding:7px}article button:hover{background:#fff0eb}
+time{font-variant-numeric:tabular-nums;color:#26795f}p{margin:5px 0;color:#627369;font-size:14px}
+@media(max-width:550px){form>*{width:100%}input{flex:auto}select{width:100%}}
+</style>
+<main><small>KOLEKTYWNIE</small><header><h1>Plan tygodnia</h1><select id="weeks" aria-label="Wybierz tydzień"></select></header>
+<form><select id="day" aria-label="Data" required></select><input placeholder="Nazwa wydarzenia" aria-label="Nazwa wydarzenia" maxlength="250" required pattern=".*\S.*"><button>+ Dodaj</button></form>
+<p id="status" role="status"></p><div id="list"></div></main>
+<script>
+const $=s=>document.querySelector(s), weeks=$('#weeks'), day=$('#day'), form=$('form')
+const node=(tag,value)=>{const el=document.createElement(tag);el.textContent=value;return el}
+async function api(path,data){
+ const r=await fetch(path,data?{method:'POST',headers:{'Content-Type':'application/json','X-Plan':'1'},body:JSON.stringify(data)}:{})
+ if(!r.ok)throw Error()
+ return r.json()
+}
+async function refresh(action){
+ const previous=day.value
+ $('#list').replaceChildren()
+ day.replaceChildren()
+ weeks.disabled=true
+ $('form button').disabled=true
+ $('#status').textContent='Wczytywanie…'
+ let saved=false
+ try{
+  if(action){await action();saved=true}
+  if(!weeks.length){
+   const options=await api('/weeks')
+   options.forEach((v,i)=>weeks.add(new Option(v.label,v.date,false,i===1)))
+  }
+  const week=await api('/week?monday='+weeks.value)
+  for(const [date,{label,events}] of Object.entries(week)){
+   day.add(new Option(label,date,false,date===previous))
+   const section=node('section','')
+   section.append(node('h2',label))
+   if(!events.length)section.append(node('p','Brak wydarzeń'))
+   for(const e of events){
+    const row=node('article',''),del=node('button','Usuń')
+    del.onclick=()=>{if(confirm('Usunąć z planu: '+e.name+'?'))refresh(()=>api('/remove/'+e.id,{}))}
+    if(e.time)row.append(node('time',e.time))
+    row.append(node('span',e.name),del)
+    section.append(row)
+   }
+   $('#list').append(section)
+  }
+  $('#status').textContent='Zmiany są widoczne tylko w tym planie.'
+  $('form button').disabled=false
+ }catch{
+  $('#status').textContent=(saved?'Zapisano zmianę. ':action?'Nie potwierdzono zapisu. ':'')+'Nie udało się wczytać planu. '
+  const retry=node('button','Odśwież')
+  retry.onclick=()=>refresh()
+  $('#status').append(retry)
+ }finally{weeks.disabled=false}
+}
+weeks.onchange=()=>refresh()
+form.onsubmit=e=>{
+ e.preventDefault()
+ const data={day:day.value,name:$('input').value}
+ refresh(async()=>{await api('/add',data);$('input').value=''})
+}
+refresh()
+</script></html>
