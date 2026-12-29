@@ -22,7 +22,7 @@ class Tests(unittest.TestCase):
         events = [("a"*64, "Weekend", start-app.DAY, start+2*app.DAY, False),
                   ("b"*64, "Meeting", start, start, True)]
         url = "/week?monday="+day
-        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "DB", Path(tmp)/"db"), patch.object(app, "download", return_value=events):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "DB", Path(tmp)/"db"), patch.object(app, "download", return_value=b"feed"), patch.object(app, "expand", return_value=events):
             data = client.get(url).json()
             self.assertEqual([len(x["events"]) for x in data.values()], [2,1,0,0,0,0,0])
             self.assertEqual(client.post("/remove/"+"a"*64).status_code, 403)
@@ -66,10 +66,12 @@ END:VCALENDAR
             self.assertEqual(app.overlaps(start, end, monday, following), expected)
 
     def test_download_errors_hide_url(self):
-        response = app.httpx.Response(403, request=app.httpx.Request("GET", app.URL))
-        with patch.object(app.httpx, "get", return_value=response), self.assertLogs("app") as logs:
+        response = app.requests.Response()
+        response.url = app.URL
+        response.status_code = 403
+        with patch.object(app.requests, "get", return_value=response), self.assertLogs("app") as logs:
             with self.assertRaises(app.HTTPException) as error:
-                app.download(date(2027, 1, 4))
+                app.download()
         self.assertEqual(error.exception.status_code, 502)
         self.assertIn("HTTP 403", logs.output[0])
         self.assertNotIn(app.URL, logs.output[0])
@@ -121,3 +123,22 @@ END:VCALENDAR
         self.assertEqual(by_name["Floating"][3].hour, 3)
         self.assertEqual(by_name["Day"][3].date(), date(2027, 1, 11))
         self.assertEqual(by_name["Weekly"][2].date(), date(2027, 1, 4))
+
+    def test_selected_week_never_sent_to_google(self):
+        monday = date(2027, 1, 4)
+        raw = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+        with (patch.object(app, "choices", return_value=[monday]),
+              patch.object(app.requests, "get") as get,
+              patch.object(app, "expand", return_value=[]) as expand,
+              patch.object(app, "build_week", return_value={})):
+            get.return_value.content = raw
+            app.week(monday)
+            get.assert_called_once_with(app.URL, timeout=30)
+            get.return_value.raise_for_status.assert_called_once_with()
+            expand.assert_called_once_with(raw, monday)
+
+    def test_html_instead_of_calendar(self):
+        with self.assertRaises(app.HTTPException) as error:
+            app.expand(b"<html>login required</html>", date(2027, 1, 4))
+        self.assertIn("iCal", error.exception.detail)
+        self.assertNotIn("login", error.exception.detail)
