@@ -179,3 +179,26 @@ END:VCALENDAR
             self.assertIsNone(restored[0]["category"])
             self.assertEqual(rows(day), restored)
             self.assertEqual([e["category"] for e in rows(other)], ["closed", None])
+
+    def test_local_times_and_order(self):
+        monday = app.choices()[1]
+        day = monday.isoformat()
+        start = app.local(monday).replace(hour=10)
+        events = [("a"*64, "Google", start, start, True)]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "DB", Path(tmp)/"db"):
+            for name, first, last in [("Late", "11:00", None), ("Early", "09:15", "09:45")]:
+                app.add(app.Item(day=monday, name=name, starts=first, ends=last))
+            rows = app.build_week(monday, events)[day]["events"]
+            self.assertEqual([x["time"] for x in rows], ["09:15", "10:00", "11:00"])
+            self.assertEqual(rows[0]["end"][11:16], "09:45")
+            self.assertEqual(rows[2]["start"], rows[2]["end"])
+            with self.assertRaises(ValueError):
+                app.Item(day=monday, name="Bad", starts="24:60")
+            for first in (None, "12:00", "13:00"):
+                with self.assertRaises(app.HTTPException):
+                    app.add(app.Item(day=monday, name="Bad", starts=first, ends="12:00"))
+            app.remove(rows[0]["id"], app.WeekSelection(monday=monday))
+            with patch.object(app, "download"), patch.object(app, "expand", return_value=[]):
+                app.reset(app.WeekSelection(monday=monday))
+            with app.closing(app.connect()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM local_times").fetchone()[0], 0)
