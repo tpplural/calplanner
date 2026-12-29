@@ -52,4 +52,8 @@ The dropdown offers last week, next week (default), and the following two weeks 
 
 GET /week?monday=YYYY-MM-DD returns build_week() as JSON. Reuse this dictionary for additional sections. ISO dates map to label and events. Imported entries have id, name, source, time, start, end and all_day. Local entries have id, name, source and an empty time. A multi-day occurrence appears on every affected date with its time on the first day. End dates are exclusive.
 
-All editors share SQLite changes. Removing an imported occurrence hides it across its days using its UID and recurrence identity. Other occurrences remain visible. Local additions are date-only and deleted permanently on removal. No writes go to Google. No automatic pruning or undo. Use a separate database if switching calendars.
+All editors share SQLite changes. Removing an imported occurrence hides it across its days in the selected week using its UID and recurrence identity. Other occurrences remain visible. Local additions are date-only and deleted permanently on removal. No writes go to Google. No automatic pruning or undo. Use a separate database if switching calendars.
+
+Each event has a category selector. The publication text uses 🟢 zajęcia bezpłatne, 🟠 zajęcia płatne or 🟡 grupa zamknięta. Existing title rules supply the default until an editor chooses a category. Choices are shared and saved in plan.sqlite for the selected week and occurrence. Changing a category updates all days of that occurrence in the displayed week without downloading the feed again.
+
+Reset requires confirmation. It fetches the latest calendar first, then clears the selected week's local additions, removals and category choices for all editors. Other weeks and Google Calendar stay unchanged. Reload the page after deploying so the browser sends the selected Monday with removal requests.
