@@ -177,10 +177,14 @@ def expand(raw, monday):
 
 def connect():
     db = sqlite3.connect(DB)
+    db.execute("PRAGMA foreign_keys=ON")
     db.execute("CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, day TEXT, name TEXT)")
     db.execute("""CREATE TABLE IF NOT EXISTS week_edits (
         monday TEXT, id TEXT, category TEXT, hidden INTEGER DEFAULT 0,
         PRIMARY KEY (monday, id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS local_times (
+        id TEXT PRIMARY KEY REFERENCES edits(id) ON DELETE CASCADE,
+        starts TEXT NOT NULL, ends TEXT)""")
     return db
 
 
@@ -206,8 +210,15 @@ def build_week(monday, events):
                 clock = start.strftime("%H:%M") if timed and start.date() == day else ""
                 items.append(dict(id=key, name=name, time=clock, source="google",
                                   start=start.isoformat(), end=end.isoformat(), all_day=not timed))
-            for key, name in db.execute("SELECT id,name FROM edits WHERE day=?", (day.isoformat(),)):
-                items.append(dict(id=key, name=name, time="", source="local"))
+            for key, name, starts, ends in db.execute(
+                    """SELECT edits.id,name,starts,ends FROM edits
+                       LEFT JOIN local_times USING(id) WHERE day=?""", (day.isoformat(),)):
+                item = dict(id=key, name=name, time=starts or "", source="local")
+                if starts:
+                    start = datetime.combine(day, time.fromisoformat(starts), TZ)
+                    end = datetime.combine(day, time.fromisoformat(ends), TZ) if ends else start
+                    item.update(start=start.isoformat(), end=end.isoformat(), all_day=False)
+                items.append(item)
             for item in items:
                 item["category"] = categories.get(item["id"])
             week[day.isoformat()] = dict(label=f"{label} {day:%d.%m}",
@@ -232,18 +243,29 @@ def week(monday: date):
     return build_week(monday, expand(download(), monday))
 
 
+CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
 class Item(BaseModel):
     day: date
     name: str = Field(max_length=250)
+    starts: str | None = Field(default=None, pattern=CLOCK)
+    ends: str | None = Field(default=None, pattern=CLOCK)
 
 
 @app.post("/add")
 def add(item: Item):
     if not item.name.strip() or item.day - item.day.weekday()*DAY not in choices():
         raise HTTPException(400)
+    if item.ends and (not item.starts or item.ends <= item.starts):
+        raise HTTPException(422, "Koniec musi być później niż początek.")
+    key = uuid.uuid4().hex
     with closing(connect()) as db, db:
-        db.execute("INSERT INTO edits VALUES (?,?,?)",
-                   (uuid.uuid4().hex, item.day.isoformat(), item.name.strip()))
+        db.execute("INSERT INTO edits(id,day,name) VALUES (?,?,?)",
+                   (key, item.day.isoformat(), item.name.strip()))
+        if item.starts:
+            db.execute("INSERT INTO local_times(id,starts,ends) VALUES (?,?,?)",
+                       (key, item.starts, item.ends))
 
 
 class WeekSelection(BaseModel):
