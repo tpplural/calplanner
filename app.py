@@ -3,12 +3,13 @@ from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from secrets import compare_digest
+import logging
 import os
 import sqlite3
 import uuid
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
+import requests
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -49,37 +50,128 @@ def choices():
     return [monday + i * 7 * DAY for i in (-1, 1, 2, 3)]
 
 
-def local(value):
+def local(value, source_tz=TZ):
     if isinstance(value, datetime):
-        return value.astimezone(TZ) if value.tzinfo else value.replace(tzinfo=TZ)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=source_tz)
+        return value.astimezone(TZ)
+    # DATE values have no timezone. Preserve their calendar day in the UI.
     return datetime.combine(value, time.min, TZ)
 
 
-def expand(raw, monday):
-    from icalendar import Calendar
-    import recurring_ical_events
+def feed_zone(calendar):
+    name = calendar.get("X-WR-TIMEZONE")
+    zones = calendar.walk("VTIMEZONE")
+    if name:
+        try:
+            return ZoneInfo(str(name))
+        except (ValueError, ZoneInfoNotFoundError):
+            pass
+    for zone in zones:
+        if str(zone.get("TZID")) == str(name) or (not name and len(zones) == 1):
+            try:
+                return zone.to_tz()
+            except (ValueError, KeyError):
+                break
+    return ZoneInfo("UTC")
 
-    calendar = Calendar.from_ical(raw)
-    query = recurring_ical_events.of(calendar)
-    for event in query.between(local(monday), local(monday + 7 * DAY)):
+
+def bounds(event, source_tz):
+    raw = event["DTSTART"].dt
+    timed = isinstance(raw, datetime)
+    start = local(raw, source_tz)
+    if "DTEND" in event:
+        end = local(event["DTEND"].dt, source_tz)
+    elif "DURATION" in event:
+        base = start
+        if timed:
+            base = raw if raw.tzinfo else raw.replace(tzinfo=source_tz)
+        end = local(base + event["DURATION"].dt)
+    else:
+        end = start if timed else start + DAY
+    return start, end, timed
+
+
+def overlaps(start, end, lower, upper):
+    # DTEND is exclusive. A point event belongs to the day of its start.
+    if start == end:
+        return lower <= start < upper
+    return start < upper and end > lower
+
+
+def candidates(calendar, lower, upper, source_tz):
+    from icalendar import Calendar
+
+    events = calendar.walk("VEVENT")
+    series = {str(e["UID"]) for e in events
+              if any(field in e for field in ("RRULE", "RDATE", "RECURRENCE-ID"))}
+    recurring = Calendar()
+    for zone in calendar.walk("VTIMEZONE"):
+        recurring.add_component(zone)
+    for event in events:
+        # Keep moved and cancelled instances with their master.
+        if str(event["UID"]) in series:
+            recurring.add_component(event)
+        else:
+            yield event
+    if series:
+        import recurring_ical_events
+        # Include adjacent dates for floating times and DATEs in other zones.
+        # The exact Warsaw window is enforced after expansion.
+        yield from recurring_ical_events.of(recurring).between(
+            lower.astimezone(source_tz) - DAY, upper.astimezone(source_tz) + DAY)
+
+
+def week_events(calendar, monday):
+    source_tz = feed_zone(calendar)
+    lower, upper = local(monday), local(monday + 7 * DAY)
+    for event in candidates(calendar, lower, upper, source_tz):
         if str(event.get("STATUS", "")).upper() == "CANCELLED":
             continue
-        start = event.decoded("DTSTART")
-        timed = isinstance(start, datetime)
-        end = event.decoded("DTEND") if "DTEND" in event else start + (
-            event.decoded("DURATION") if "DURATION" in event else DAY * (not timed))
-        instance = event.decoded("RECURRENCE-ID") if "RECURRENCE-ID" in event else start
-        key = sha256(f"{event['UID']}|{local(instance).isoformat()}".encode()).hexdigest()
-        yield key, str(event.get("SUMMARY") or "Bez nazwy"), local(start), local(end), timed
+        start, end, timed = bounds(event, source_tz)
+        if not overlaps(start, end, lower, upper):
+            continue
+        instance = event["RECURRENCE-ID"].dt if "RECURRENCE-ID" in event else start
+        identity = local(instance, source_tz).isoformat()
+        key = sha256(f"{event['UID']}|{identity}".encode()).hexdigest()
+        yield key, str(event.get("SUMMARY") or "Bez nazwy"), start, end, timed
 
 
-def download(monday):
+def calendar_error(stage, exc):
+    # Never include exception messages, response bodies or the private URL.
+    reason = type(exc).__name__
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        reason = f"HTTP {exc.response.status_code}"
+    if isinstance(exc, ModuleNotFoundError) and exc.name in ("icalendar", "recurring_ical_events"):
+        reason = f"brak modułu {exc.name}"
+    detail = f"iCal — {stage} ({reason})"
+    logging.getLogger(__name__).error("%s", detail)
+    return HTTPException(502, detail)
+
+
+def download():
+    """Fetch the entire feed. Week selection is strictly local."""
     try:
-        response = httpx.get(URL, timeout=20)
+        response = requests.get(URL, timeout=30)
         response.raise_for_status()
-        return list(expand(response.content, monday))
-    except Exception:
-        raise HTTPException(502, "Nie udało się pobrać lub odczytać kalendarza.") from None
+        return response.content
+    except requests.RequestException as exc:
+        raise calendar_error("pobieranie", exc) from None
+
+
+def expand(raw, monday):
+    raw = raw.lstrip().removeprefix(b"\xef\xbb\xbf").lstrip()
+    if not raw.startswith(b"BEGIN:VCALENDAR"):
+        raise HTTPException(502, "iCal — odpowiedź nie zawiera kalendarza. Sprawdź adres iCal.")
+    try:
+        from icalendar import Calendar
+        calendar = Calendar.from_ical(raw)
+    except Exception as exc:
+        raise calendar_error("odczyt kalendarza", exc) from None
+    try:
+        return list(week_events(calendar, monday))
+    except Exception as exc:
+        raise calendar_error("filtrowanie wydarzeń i powtórzeń", exc) from None
 
 
 def connect():
@@ -96,9 +188,7 @@ def build_week(monday, events):
             day = monday + i * DAY
             items = []
             for key, name, start, end, timed in events:
-                if key in hidden or start >= local(day + DAY):
-                    continue
-                if end <= local(day) and start.date() != day:
+                if key in hidden or not overlaps(start, end, local(day), local(day + DAY)):
                     continue
                 clock = start.strftime("%H:%M") if timed and start.date() == day else ""
                 items.append(dict(id=key, name=name, time=clock, source="google",
@@ -124,7 +214,7 @@ def weeks():
 def week(monday: date):
     if monday not in choices():
         raise HTTPException(400)
-    return build_week(monday, download(monday))
+    return build_week(monday, expand(download(), monday))
 
 
 class Item(BaseModel):

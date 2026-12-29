@@ -31,7 +31,13 @@ const $=s=>document.querySelector(s), weeks=$('#weeks'), day=$('#day'), form=$('
 const node=(tag,value)=>{const el=document.createElement(tag);el.textContent=value;return el}
 async function api(path,data){
  const r=await fetch(path,data?{method:'POST',headers:{'Content-Type':'application/json','X-Plan':'1'},body:JSON.stringify(data)}:{})
- if(!r.ok)throw Error()
+ if(!r.ok){
+  const body=await r.json().catch(()=>({}))
+  const error=new Error()
+  if(r.status===502 && typeof body.detail==='string' && body.detail.startsWith('iCal —'))
+   error.calendarDetail=body.detail
+  throw error
+ }
  return r.json()
 }
 function marker(name){
@@ -109,8 +115,9 @@ async function refresh(action){
   renderSummary(week)
   $('#status').textContent='Zmiany są widoczne tylko w tym planie.'
   $('form button').disabled=false
- }catch{
+ }catch(error){
   $('#status').textContent=(saved?'Zapisano zmianę. ':action?'Nie potwierdzono zapisu. ':'')+'Nie udało się wczytać planu. '
+  if(error.calendarDetail)$('#status').textContent+=error.calendarDetail+' '
   const retry=node('button','Odśwież')
   retry.onclick=()=>refresh()
   $('#status').append(retry)
