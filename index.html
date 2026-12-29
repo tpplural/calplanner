@@ -17,9 +17,14 @@ time{font-variant-numeric:tabular-nums;color:#26795f}p{margin:5px 0;color:#62736
 #summary{margin-top:32px}
 #output{white-space:pre-wrap;overflow-wrap:anywhere;font:16px/1.3 Arial,sans-serif;color:#111;margin-top:12px}
 #copy{padding:6px 12px;font-size:14px}
+.actions{display:grid;gap:6px}
+#reset{background:transparent;color:#903421;border-color:#bb9387;font-size:14px;padding:6px}
+article select{font-size:14px;padding:7px}
+@media(max-width:600px){article span{flex-basis:70%}article select{width:auto;flex:1}}
 </style>
 <main><small>KOLEKTYWNIE</small><header><h1>Plan tygodnia</h1><select id="weeks" aria-label="Wybierz tydzień"></select></header>
-<form><select id="day" aria-label="Data" required></select><input placeholder="Nazwa wydarzenia" aria-label="Nazwa wydarzenia" maxlength="250" required pattern=".*\S.*"><button>+ Dodaj</button></form>
+<form><select id="day" aria-label="Data" required></select><input placeholder="Nazwa wydarzenia" aria-label="Nazwa wydarzenia" maxlength="250" required pattern=".*\S.*"><div class="actions"><button>+ Dodaj</button>
+<button type="button" id="reset">Reset</button></div></form>
 <p id="status" role="status"></p><div id="list"></div>
 <section id="summary" hidden>
  <header><h2>Plan do publikacji</h2><button id="copy">Kopiuj plan</button></header>
@@ -40,10 +45,50 @@ async function api(path,data){
  }
  return r.json()
 }
-function marker(name){
- if(/spotkanie otwarte/i.test(name))return '🟢'
- if(/senior/i.test(name))return '🟡'
- return '🟠'
+const categories={
+ free:'🟢 zajęcia bezpłatne',
+ paid:'🟠 zajęcia płatne',
+ closed:'🟡 grupa zamknięta'
+}
+function categoryOf(event){
+ if(event.category)return event.category
+ if(/spotkanie otwarte/i.test(event.name))return 'free'
+ if(/senior/i.test(event.name))return 'closed'
+ return 'paid'
+}
+
+function categorySelect(event,week){
+ const select=document.createElement('select')
+ select.dataset.event=event.id
+ select.setAttribute('aria-label','Rodzaj zajęć: '+event.name)
+ for(const [key,label] of Object.entries(categories))select.add(new Option(label,key))
+ select.value=categoryOf(event)
+ select.onchange=async()=>{
+  const previous=event.category
+  const update=value=>{
+   for(const day of Object.values(week)){
+    for(const entry of day.events)if(entry.id===event.id)entry.category=value
+   }
+   for(const other of document.querySelectorAll('article select')){
+    if(other.dataset.event===event.id)other.value=categoryOf(event)
+   }
+   renderSummary(week)
+  }
+  $('#feedback').textContent=''
+  update(select.value)
+  weeks.disabled=form.inert=$('#list').inert=$('#copy').disabled=true
+  $('#status').textContent='Zapisywanie…'
+  try{
+   await api('/category/'+event.id,{monday:weeks.value,category:event.category})
+   $('#status').textContent='Zapisano rodzaj zajęć.'
+  }catch{
+   update(previous)
+   $('#status').textContent='Nie potwierdzono zapisu. Odśwież stronę.'
+  }finally{
+   weeks.disabled=form.inert=$('#list').inert=$('#copy').disabled=false
+  }
+ }
+ return select
 }
 
 // ISO values already use Warsaw time. Keep them independent of the browser zone.
@@ -55,7 +100,7 @@ function eventLine(event,date){
   const to=end.slice(0,10)===date ? end.slice(11,16) : '24:00'
   hours=from===to ? from+' ' : from+'-'+to+' '
  }
- return marker(name)+' '+hours+name
+ return categories[categoryOf(event)].split(' ')[0]+' '+hours+name
 }
 
 function renderSummary(week){
@@ -88,16 +133,17 @@ async function refresh(action){
  $('#list').replaceChildren()
  day.replaceChildren()
  weeks.disabled=true
- $('form button').disabled=true
+ $('#reset').disabled=$('form button').disabled=true
  $('#status').textContent='Wczytywanie…'
  let saved=false
  try{
-  if(action){await action();saved=true}
+  let result
+  if(action){result=await action();saved=true}
   if(!weeks.length){
    const options=await api('/weeks')
    options.forEach((v,i)=>weeks.add(new Option(v.label,v.date,false,i===1)))
   }
-  const week=await api('/week?monday='+weeks.value)
+  const week=result ?? await api('/week?monday='+weeks.value)
   for(const [date,{label,events}] of Object.entries(week)){
    day.add(new Option(label,date,false,date===previous))
    const section=node('section','')
@@ -105,16 +151,16 @@ async function refresh(action){
    if(!events.length)section.append(node('p','Brak wydarzeń'))
    for(const e of events){
     const row=node('article',''),del=node('button','Usuń')
-    del.onclick=()=>{if(confirm('Usunąć z planu: '+e.name+'?'))refresh(()=>api('/remove/'+e.id,{}))}
+    del.onclick=()=>{if(confirm('Usunąć z planu: '+e.name+'?'))refresh(()=>api('/remove/'+e.id,{monday:weeks.value}))}
     if(e.time)row.append(node('time',e.time))
-    row.append(node('span',e.name),del)
+    row.append(node('span',e.name),categorySelect(e,week),del)
     section.append(row)
    }
    $('#list').append(section)
   }
   renderSummary(week)
   $('#status').textContent='Zmiany są widoczne tylko w tym planie.'
-  $('form button').disabled=false
+  $('#reset').disabled=$('form button').disabled=false
  }catch(error){
   $('#status').textContent=(saved?'Zapisano zmianę. ':action?'Nie potwierdzono zapisu. ':'')+'Nie udało się wczytać planu. '
   if(error.calendarDetail)$('#status').textContent+=error.calendarDetail+' '
@@ -122,6 +168,12 @@ async function refresh(action){
   retry.onclick=()=>refresh()
   $('#status').append(retry)
  }finally{weeks.disabled=false}
+}
+$('#reset').onclick=()=>{
+ const label=weeks.selectedOptions[0].text
+ if(confirm('Przywrócić tydzień '+label+' z kalendarza? Wszystkie lokalne zmiany w tym tygodniu zostaną usunięte dla wszystkich użytkowników.')){
+  refresh(()=>api('/reset',{monday:weeks.value}))
+ }
 }
 weeks.onchange=()=>refresh()
 form.onsubmit=e=>{
