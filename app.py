@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
+import requests
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -73,7 +73,7 @@ def feed_zone(calendar):
                 return zone.to_tz()
             except (ValueError, KeyError):
                 break
-    return TZ
+    return ZoneInfo("UTC")
 
 
 def bounds(event, source_tz):
@@ -101,7 +101,6 @@ def overlaps(start, end, lower, upper):
 
 def candidates(calendar, lower, upper, source_tz):
     from icalendar import Calendar
-    import recurring_ical_events
 
     events = calendar.walk("VEVENT")
     series = {str(e["UID"]) for e in events
@@ -116,16 +115,14 @@ def candidates(calendar, lower, upper, source_tz):
         else:
             yield event
     if series:
+        import recurring_ical_events
         # Include adjacent dates for floating times and DATEs in other zones.
         # The exact Warsaw window is enforced after expansion.
         yield from recurring_ical_events.of(recurring).between(
             lower.astimezone(source_tz) - DAY, upper.astimezone(source_tz) + DAY)
 
 
-def expand(raw, monday):
-    from icalendar import Calendar
-
-    calendar = Calendar.from_ical(raw)
+def week_events(calendar, monday):
     source_tz = feed_zone(calendar)
     lower, upper = local(monday), local(monday + 7 * DAY)
     for event in candidates(calendar, lower, upper, source_tz):
@@ -140,19 +137,41 @@ def expand(raw, monday):
         yield key, str(event.get("SUMMARY") or "Bez nazwy"), start, end, timed
 
 
-def download(monday):
-    stage = "download"
+def calendar_error(stage, exc):
+    # Never include exception messages, response bodies or the private URL.
+    reason = type(exc).__name__
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        reason = f"HTTP {exc.response.status_code}"
+    if isinstance(exc, ModuleNotFoundError) and exc.name in ("icalendar", "recurring_ical_events"):
+        reason = f"brak modułu {exc.name}"
+    detail = f"iCal — {stage} ({reason})"
+    logging.getLogger(__name__).error("%s", detail)
+    return HTTPException(502, detail)
+
+
+def download():
+    """Fetch the entire feed. Week selection is strictly local."""
     try:
-        response = httpx.get(URL, timeout=30, follow_redirects=True)
+        response = requests.get(URL, timeout=30)
         response.raise_for_status()
-        stage = "parse/expand"
-        return list(expand(response.content, monday))
+        return response.content
+    except requests.RequestException as exc:
+        raise calendar_error("pobieranie", exc) from None
+
+
+def expand(raw, monday):
+    raw = raw.lstrip().removeprefix(b"\xef\xbb\xbf").lstrip()
+    if not raw.startswith(b"BEGIN:VCALENDAR"):
+        raise HTTPException(502, "iCal — odpowiedź nie zawiera kalendarza. Sprawdź adres iCal.")
+    try:
+        from icalendar import Calendar
+        calendar = Calendar.from_ical(raw)
     except Exception as exc:
-        # HTTP exception text may contain the private feed address.
-        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "-"
-        logging.getLogger(__name__).error("iCal %s failed (%s, HTTP %s)",
-                                          stage, type(exc).__name__, status)
-        raise HTTPException(502, "Nie udało się pobrać lub odczytać kalendarza.") from None
+        raise calendar_error("odczyt kalendarza", exc) from None
+    try:
+        return list(week_events(calendar, monday))
+    except Exception as exc:
+        raise calendar_error("filtrowanie wydarzeń i powtórzeń", exc) from None
 
 
 def connect():
@@ -195,7 +214,7 @@ def weeks():
 def week(monday: date):
     if monday not in choices():
         raise HTTPException(400)
-    return build_week(monday, download(monday))
+    return build_week(monday, expand(download(), monday))
 
 
 class Item(BaseModel):
