@@ -1,3 +1,4 @@
+from typing import Literal
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from hashlib import sha256
@@ -176,14 +177,30 @@ def expand(raw, monday):
 
 def connect():
     db = sqlite3.connect(DB)
+    db.execute("PRAGMA foreign_keys=ON")
     db.execute("CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, day TEXT, name TEXT)")
+    db.execute("""CREATE TABLE IF NOT EXISTS week_edits (
+        monday TEXT, id TEXT, category TEXT, hidden INTEGER DEFAULT 0,
+        PRIMARY KEY (monday, id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS local_times (
+        id TEXT PRIMARY KEY REFERENCES edits(id) ON DELETE CASCADE,
+        starts TEXT NOT NULL, ends TEXT)""")
     return db
 
 
 def build_week(monday, events):
     week = {}
     with closing(connect()) as db:
+        # Legacy removals have no week. A week-specific row takes precedence.
         hidden = {row[0] for row in db.execute("SELECT id FROM edits WHERE day IS NULL")}
+        categories = {}
+        for key, category, removed in db.execute(
+                "SELECT id,category,hidden FROM week_edits WHERE monday=?", (monday.isoformat(),)):
+            categories[key] = category
+            if removed:
+                hidden.add(key)
+            else:
+                hidden.discard(key)
         for i, label in enumerate(DAYS):
             day = monday + i * DAY
             items = []
@@ -193,8 +210,17 @@ def build_week(monday, events):
                 clock = start.strftime("%H:%M") if timed and start.date() == day else ""
                 items.append(dict(id=key, name=name, time=clock, source="google",
                                   start=start.isoformat(), end=end.isoformat(), all_day=not timed))
-            for key, name in db.execute("SELECT id,name FROM edits WHERE day=?", (day.isoformat(),)):
-                items.append(dict(id=key, name=name, time="", source="local"))
+            for key, name, starts, ends in db.execute(
+                    """SELECT edits.id,name,starts,ends FROM edits
+                       LEFT JOIN local_times USING(id) WHERE day=?""", (day.isoformat(),)):
+                item = dict(id=key, name=name, time=starts or "", source="local")
+                if starts:
+                    start = datetime.combine(day, time.fromisoformat(starts), TZ)
+                    end = datetime.combine(day, time.fromisoformat(ends), TZ) if ends else start
+                    item.update(start=start.isoformat(), end=end.isoformat(), all_day=False)
+                items.append(item)
+            for item in items:
+                item["category"] = categories.get(item["id"])
             week[day.isoformat()] = dict(label=f"{label} {day:%d.%m}",
                                          events=sorted(items, key=lambda x: x["time"]))
     return week
@@ -217,26 +243,81 @@ def week(monday: date):
     return build_week(monday, expand(download(), monday))
 
 
+CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
 class Item(BaseModel):
     day: date
     name: str = Field(max_length=250)
+    starts: str | None = Field(default=None, pattern=CLOCK)
+    ends: str | None = Field(default=None, pattern=CLOCK)
 
 
 @app.post("/add")
 def add(item: Item):
     if not item.name.strip() or item.day - item.day.weekday()*DAY not in choices():
         raise HTTPException(400)
+    if item.ends and (not item.starts or item.ends <= item.starts):
+        raise HTTPException(422, "Koniec musi być później niż początek.")
+    key = uuid.uuid4().hex
     with closing(connect()) as db, db:
-        db.execute("INSERT INTO edits VALUES (?,?,?)",
-                   (uuid.uuid4().hex, item.day.isoformat(), item.name.strip()))
+        db.execute("INSERT INTO edits(id,day,name) VALUES (?,?,?)",
+                   (key, item.day.isoformat(), item.name.strip()))
+        if item.starts:
+            db.execute("INSERT INTO local_times(id,starts,ends) VALUES (?,?,?)",
+                       (key, item.starts, item.ends))
+
+
+class WeekSelection(BaseModel):
+    monday: date
+
+
+class Category(WeekSelection):
+    category: Literal["free", "paid", "closed"]
+
+
+def selected_week(selection, key=None):
+    if selection.monday not in choices():
+        raise HTTPException(400)
+    if key is not None and (len(key) not in (32, 64) or
+                            any(c not in "0123456789abcdef" for c in key)):
+        raise HTTPException(400)
+    return selection.monday.isoformat()
+
+
+@app.post("/category/{key}")
+def categorize(key: str, selection: Category):
+    monday = selected_week(selection, key)
+    with closing(connect()) as db, db:
+        db.execute("""INSERT INTO week_edits(monday,id,category) VALUES (?,?,?)
+                      ON CONFLICT(monday,id) DO UPDATE SET category=excluded.category""",
+                   (monday, key, selection.category))
 
 
 @app.post("/remove/{key}")
-def remove(key: str):
-    if len(key) not in (32, 64) or any(c not in "0123456789abcdef" for c in key):
-        raise HTTPException(400)
+def remove(key: str, selection: WeekSelection):
+    monday = selected_week(selection, key)
     with closing(connect()) as db, db:
         if len(key) == 32:
-            db.execute("DELETE FROM edits WHERE id=?", (key,))
+            db.execute("DELETE FROM edits WHERE id=? AND day>=? AND day<?",
+                       (key, monday, (selection.monday + 7 * DAY).isoformat()))
+            db.execute("DELETE FROM week_edits WHERE monday=? AND id=?", (monday, key))
         else:
-            db.execute("INSERT OR IGNORE INTO edits(id) VALUES (?)", (key,))
+            db.execute("INSERT OR REPLACE INTO week_edits(monday,id,hidden) VALUES (?,?,1)",
+                       (monday, key))
+
+
+@app.post("/reset")
+def reset(selection: WeekSelection):
+    monday = selected_week(selection)
+    # Fetch and fully expand first so a feed failure cannot discard the user's edits.
+    events = expand(download(), selection.monday)
+    with closing(connect()) as db, db:
+        db.execute("DELETE FROM edits WHERE day>=? AND day<?",
+                   (monday, (selection.monday + 7 * DAY).isoformat()))
+        db.execute("DELETE FROM week_edits WHERE monday=?", (monday,))
+        # Restore legacy deletions here without changing adjacent weeks.
+        db.executemany("""INSERT OR IGNORE INTO week_edits(monday,id)
+                          SELECT ?,id FROM edits WHERE day IS NULL AND id=?""",
+                       ((monday, event[0]) for event in events))
+    return build_week(selection.monday, events)

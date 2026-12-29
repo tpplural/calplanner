@@ -27,11 +27,11 @@ class Tests(unittest.TestCase):
             self.assertEqual([len(x["events"]) for x in data.values()], [2,1,0,0,0,0,0])
             self.assertEqual(client.post("/remove/"+"a"*64).status_code, 403)
             client.headers["x-plan"]="1"
-            client.post("/remove/"+"a"*64)
+            client.post("/remove/"+"a"*64,json={"monday":day})
             client.post("/add",json={"day":day,"name":"Próba"})
             items=client.get(url).json()[day]["events"]
             self.assertEqual([x["name"] for x in items], ["Próba","Meeting"])
-            client.post("/remove/"+items[0]["id"])
+            client.post("/remove/"+items[0]["id"],json={"monday":day})
             self.assertEqual(len(client.get(url).json()[day]["events"]),1)
 
     def test_recurrence(self):
@@ -142,3 +142,63 @@ END:VCALENDAR
             app.expand(b"<html>login required</html>", date(2027, 1, 4))
         self.assertIn("iCal", error.exception.detail)
         self.assertNotIn("login", error.exception.detail)
+
+    def test_categories_and_week_reset(self):
+        client = TestClient(app.app, headers={"x-plan":"1"})
+        client.auth = ("plan", "test")
+        monday, following = app.choices()[1:3]
+        day, other = monday.isoformat(), following.isoformat()
+        start = app.local(monday)
+        key = "c"*64
+        events = [(key, "Trip", start, start+8*app.DAY, False)]
+        def rows(d):
+            return client.get("/week?monday="+d).json()[d]["events"]
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(app, "DB", Path(tmp)/"db"),
+              patch.object(app, "download", return_value=b"feed") as download,
+              patch.object(app, "expand", return_value=events)):
+            for d, category in [(day, "free"), (other, "closed")]:
+                client.post("/add", json={"day":d, "name":"Extra"})
+                client.post("/category/"+key, json={"monday":d, "category":category})
+                self.assertEqual(rows(d)[0]["category"], category)
+            local_id = rows(day)[1]["id"]
+            client.post("/category/"+local_id, json={"monday":day, "category":"paid"})
+            self.assertEqual(rows(day)[1]["category"], "paid")
+            self.assertEqual(client.post("/category/"+key, json={"monday":day, "category":"x"}).status_code, 422)
+            client.post("/remove/"+key, json={"monday":day})
+            self.assertEqual([e["name"] for e in rows(day)], ["Extra"])
+            download.side_effect = app.HTTPException(502)
+            self.assertEqual(client.post("/reset", json={"monday":day}).status_code, 502)
+            download.side_effect = None
+            self.assertEqual(rows(day)[0]["category"], "paid")
+            with app.closing(app.connect()) as db, db:
+                db.execute("INSERT INTO edits(id) VALUES (?)", (key,))
+            download.reset_mock()
+            restored = client.post("/reset", json={"monday":day}).json()[day]["events"]
+            download.assert_called_once_with()
+            self.assertEqual([e["name"] for e in restored], ["Trip"])
+            self.assertIsNone(restored[0]["category"])
+            self.assertEqual(rows(day), restored)
+            self.assertEqual([e["category"] for e in rows(other)], ["closed", None])
+
+    def test_local_times_and_order(self):
+        monday = app.choices()[1]
+        day = monday.isoformat()
+        start = app.local(monday).replace(hour=10)
+        events = [("a"*64, "Google", start, start, True)]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "DB", Path(tmp)/"db"):
+            for name, first, last in [("Late", "11:00", None), ("Early", "09:15", "09:45")]:
+                app.add(app.Item(day=monday, name=name, starts=first, ends=last))
+            rows = app.build_week(monday, events)[day]["events"]
+            self.assertEqual([x["time"] for x in rows], ["09:15", "10:00", "11:00"])
+            self.assertEqual(rows[0]["end"][11:16], "09:45")
+            self.assertEqual(rows[2]["start"], rows[2]["end"])
+            with self.assertRaises(ValueError):
+                app.Item(day=monday, name="Bad", starts="24:60")
+            for first in (None, "12:00", "13:00"):
+                with self.assertRaises(app.HTTPException):
+                    app.add(app.Item(day=monday, name="Bad", starts=first, ends="12:00"))
+            app.remove(rows[0]["id"], app.WeekSelection(monday=monday))
+            with patch.object(app, "download"), patch.object(app, "expand", return_value=[]):
+                app.reset(app.WeekSelection(monday=monday))
+            with app.closing(app.connect()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM local_times").fetchone()[0], 0)
