@@ -8,7 +8,7 @@ header{justify-content:space-between}h1{font: bold 38px Georgia;margin:8px 0}
 small{font-weight:750;color:#22765c;letter-spacing:2px}
 select,input,button{font:inherit;border:1px solid #ccd6cf;background:white;padding:10px;border-radius:8px;color:inherit;max-width:100%}
 button,select{cursor:pointer}form{background:#deebe2;padding:16px;border-radius:14px;margin:18px 0}
-input{flex:1;min-width:140px}form button{background:#175c49;color:white;padding-inline:20px}
+#name{flex:1;min-width:140px}form button{background:#175c49;color:white;padding-inline:20px}
 section{padding:16px 20px;margin:10px 0;background:white;border-radius:12px;border:1px solid #e4e6de}
 h2{font-size:17px;margin:0}article{padding-top:8px}article span{flex:1;overflow-wrap:anywhere}
 article button{color:#a84230;border:0;font-size:14px;padding:7px}article button:hover{background:#fff0eb}
@@ -19,11 +19,23 @@ time{font-variant-numeric:tabular-nums;color:#26795f}p{margin:5px 0;color:#62736
 #copy{padding:6px 12px;font-size:14px}
 .actions{display:grid;gap:6px}
 #reset{background:transparent;color:#903421;border-color:#bb9387;font-size:14px;padding:6px}
-article select{font-size:14px;padding:7px}
-@media(max-width:600px){article span{flex-basis:70%}article select{width:auto;flex:1}}
+.times,.dots{display:flex;align-items:center;gap:4px}
+.times input{width:5.2em;min-width:0;text-align:center;padding:10px 4px}
+.dots input{appearance:none;cursor:pointer;width:32px;height:32px;margin:0;padding:0;
+ border:6px solid white;border-radius:50%;background:var(--dot);background-clip:padding-box}
+.dots input:checked{box-shadow:inset 0 0 0 2px white,0 0 0 2px #19352e}
+.dots input:focus-visible{outline:3px solid #2966bb;outline-offset:3px}
+.dots input[value=free]{--dot:#25b65c}
+.dots input[value=paid]{--dot:#ff7900}
+.dots input[value=closed]{--dot:#ffcf11}
+@media(max-width:720px){#name{flex-basis:100%}.times{flex:1}.times input{flex:1}}
+@media(max-width:600px){article span{flex-basis:70%}.dots{margin-right:auto}}
 </style>
 <main><small>KOLEKTYWNIE</small><header><h1>Plan tygodnia</h1><select id="weeks" aria-label="Wybierz tydzień"></select></header>
-<form><select id="day" aria-label="Data" required></select><input placeholder="Nazwa wydarzenia" aria-label="Nazwa wydarzenia" maxlength="250" required pattern=".*\S.*"><div class="actions"><button>+ Dodaj</button>
+<form><select id="day" aria-label="Data" required></select><input id="name" placeholder="Nazwa wydarzenia" aria-label="Nazwa wydarzenia" maxlength="250" required pattern=".*\S.*"><div class="times">
+<input id="starts" aria-label="Początek (HH:MM)" placeholder="Od" title="HH:MM, np. 09:30" maxlength="5" pattern="([01][0-9]|2[0-3]):[0-5][0-9]">
+– <input id="ends" aria-label="Koniec (HH:MM)" placeholder="Do" title="HH:MM, np. 10:30" maxlength="5" pattern="([01][0-9]|2[0-3]):[0-5][0-9]">
+</div><div class="actions"><button>+ Dodaj</button>
 <button type="button" id="reset">Reset</button></div></form>
 <p id="status" role="status"></p><div id="list"></div>
 <section id="summary" hidden>
@@ -57,25 +69,35 @@ function categoryOf(event){
  return 'paid'
 }
 
-function categorySelect(event,week){
- const select=document.createElement('select')
- select.dataset.event=event.id
- select.setAttribute('aria-label','Rodzaj zajęć: '+event.name)
- for(const [key,label] of Object.entries(categories))select.add(new Option(label,key))
- select.value=categoryOf(event)
- select.onchange=async()=>{
+function categoryRadios(event,week,date){
+ const group=node('div','')
+ group.className='dots'
+ group.setAttribute('role','radiogroup')
+ group.setAttribute('aria-label','Rodzaj zajęć: '+event.name)
+ for(const [key,label] of Object.entries(categories)){
+  const radio=document.createElement('input')
+  radio.type='radio'
+  radio.name=date+'-'+event.id
+  radio.dataset.event=event.id
+  radio.value=key
+  radio.checked=key===categoryOf(event)
+  radio.setAttribute('aria-label',label)
+  radio.onchange=()=>save(key)
+  group.append(radio)
+ }
+ async function save(key){
   const previous=event.category
   const update=value=>{
    for(const day of Object.values(week)){
     for(const entry of day.events)if(entry.id===event.id)entry.category=value
    }
-   for(const other of document.querySelectorAll('article select')){
-    if(other.dataset.event===event.id)other.value=categoryOf(event)
+   for(const other of document.querySelectorAll('.dots input')){
+    if(other.dataset.event===event.id)other.checked=other.value===categoryOf(event)
    }
    renderSummary(week)
   }
   $('#feedback').textContent=''
-  update(select.value)
+  update(key)
   weeks.disabled=form.inert=$('#list').inert=$('#copy').disabled=true
   $('#status').textContent='Zapisywanie…'
   try{
@@ -88,7 +110,7 @@ function categorySelect(event,week){
    weeks.disabled=form.inert=$('#list').inert=$('#copy').disabled=false
   }
  }
- return select
+ return group
 }
 
 // ISO values already use Warsaw time. Keep them independent of the browser zone.
@@ -152,8 +174,11 @@ async function refresh(action){
    for(const e of events){
     const row=node('article',''),del=node('button','Usuń')
     del.onclick=()=>{if(confirm('Usunąć z planu: '+e.name+'?'))refresh(()=>api('/remove/'+e.id,{monday:weeks.value}))}
-    if(e.time)row.append(node('time',e.time))
-    row.append(node('span',e.name),categorySelect(e,week),del)
+    if(e.time){
+     const end=e.source==='local' && e.end!==e.start ? '–'+e.end.slice(11,16) : ''
+     row.append(node('time',e.time+end))
+    }
+    row.append(node('span',e.name),categoryRadios(e,week,date),del)
     section.append(row)
    }
    $('#list').append(section)
@@ -176,10 +201,23 @@ $('#reset').onclick=()=>{
  }
 }
 weeks.onchange=()=>refresh()
+const starts=$('#starts'),ends=$('#ends')
+function validateTimes(){
+ starts.required=!!ends.value
+ ends.setCustomValidity(ends.value && starts.value && ends.value<=starts.value
+  ? 'Koniec musi być później niż początek.' : '')
+}
+starts.oninput=ends.oninput=validateTimes
 form.onsubmit=e=>{
  e.preventDefault()
- const data={day:day.value,name:$('input').value}
- refresh(async()=>{await api('/add',data);$('input').value=''})
+ validateTimes()
+ if(!form.reportValidity())return
+ const data={day:day.value,name:$('#name').value,starts:starts.value||null,ends:ends.value||null}
+ refresh(async()=>{
+  await api('/add',data)
+  $('#name').value=starts.value=ends.value=''
+  validateTimes()
+ })
 }
 refresh()
 </script></html>
